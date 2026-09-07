@@ -667,6 +667,13 @@ def selftest():
         assert len(sent) == 1, f"하루 한 번이어야 함: {sent}"
         heartbeat({**cfg, "heartbeat_hour": None}, {})
         assert len(sent) == 1, "None 이면 꺼져야 함"
+        # 쿨다운 중에도 나가야 한다 (요청을 안 만드니 레이트리밋과 무관)
+        g["_cool_until"] = time.monotonic() + 30
+        try:
+            heartbeat(cfg, {"x": {"shows": {"20260901|1": {}}, "dates": [], "seen": []}})
+        finally:
+            g["_cool_until"] = 0.0
+        assert len(sent) == 2, "쿨다운 중에도 하트비트는 나가야 함"
     finally:
         g["send"], g["save_state"] = sav_send, sav_save
 
@@ -714,8 +721,10 @@ if __name__ == "__main__":
                         si += 1
                         if si >= len(pairs):  # 한 바퀴 돌면 날짜목록을 다시 읽는다
                             pairs = []
-                heartbeat(config, saved)
                 n += 1
+            # 하트비트는 CGV 에 요청을 안 하니 쿨다운과 무관하다. 안에 두면
+            # 9시 정각이 쿨다운에 걸릴 때마다 알림 시각이 몇 분씩 밀린다.
+            heartbeat(config, saved)
             if arg == "--once" and n > len(plan) + 2:
                 break
             time.sleep(tick)
