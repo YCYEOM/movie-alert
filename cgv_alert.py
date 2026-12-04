@@ -195,12 +195,19 @@ def lotte_dates(cinema):
     return [r["PlayDate"][:10].replace("-", "") for r in rows]  # "2026-12-05 오전 12:00:00"
 
 
+# 롯데 예매 링크는 영화 코드가 있어야 열린다. 알림은 회차를 받은 직후 같은 프로세스에서
+# 만들어지므로, 회차 응답에서 본 제목 -> 코드를 여기 적어두고 링크를 걸 때 꺼내 쓴다.
+# ponytail: 재시작 직후 아직 못 본 제목은 링크 없이 날짜만 나간다.
+LOTTE_MOVIE = {}
+
+
 def lotte_day(cinema, ymd, wanted):
     """롯데 하루치 회차를 CGV 와 같은 키 형식으로. 상영관 종류는 ScreenDivisionNameKR
     (수퍼플렉스·수퍼MX4D·광음LED·샤롯데…) 하나뿐이라 그걸 등급으로 본다."""
     found = {}
     for r in lotte("GetPlaySequence", playDate=f"{ymd[:4]}-{ymd[4:6]}-{ymd[6:]}",
                    cinemaID=cinema, representationMovieCode="")["PlaySeqs"]["Items"]:
+        LOTTE_MOVIE[r["MovieNameKR"].strip()] = r["RepresentationMovieCode"]
         kind = r["ScreenDivisionNameKR"]
         if not is_special({"tcscnsGradNm": kind}, wanted):
             continue
@@ -214,8 +221,8 @@ def lotte_day(cinema, ymd, wanted):
 DOW = "월화수목금토일"
 
 
-def daylabel(ymd, name=None, site_no=None):
-    """site_no 가 있으면 그 극장·그 날짜 시간표로 바로 가는 링크를 건다.
+def daylabel(ymd, target=None, title=None):
+    """target 이 있으면 그 극장·그 날짜 시간표로 바로 가는 링크를 건다.
 
     siteNo 가 데이터를, siteNm 은 화면의 극장칩 이름만 정한다(둘 다 있어야 극장이
     잡힌다). 앱으로 넘기는 딥링크는 CGV 가 공개하지 않아(assetlinks/AASA 없음)
@@ -223,10 +230,19 @@ def daylabel(ymd, name=None, site_no=None):
     """
     wd = DOW[date(int(ymd[:4]), int(ymd[4:6]), int(ymd[6:])).weekday()]
     label = f"{ymd[4:6]}/{ymd[6:]}({wd})"
-    if not site_no:
+    if not target:
         return label
-    return (f"[{label}](https://cgv.co.kr/cnm/movieBook/cinema"
-            f"?siteNo={site_no}&siteNm={urllib.parse.quote(name)}&scnYmd={ymd})")
+    if target.get("chain") == "lotte":
+        # 네이버 연동용 인자. PC·모바일웹 둘 다 읽고, 극장만으로는 무시되어 영화 코드가
+        # 필수다. 휴대폰에선 NLCHS -> NLCMW 로 넘어가며 인자는 그대로 따라간다.
+        code = LOTTE_MOVIE.get(title)
+        if not code:
+            return label
+        return (f"[{label}](https://www.lottecinema.co.kr/NLCHS/Ticketing"
+                f"?link_channelCode=naver&link_cinemaCode={target['site_no'].split('|')[-1]}"
+                f"&link_movieCd={code}&link_date={ymd[:4]}-{ymd[4:6]}-{ymd[6:]})")
+    return (f"[{label}](https://cgv.co.kr/cnm/movieBook/cinema?siteNo={target['site_no']}"
+            f"&siteNm={urllib.parse.quote(target['name'])}&scnYmd={ymd})")
 
 
 def room_rank(scns):
@@ -241,7 +257,7 @@ def room_rank(scns):
     return 9
 
 
-def render(name, keys, site_no=None):
+def render(name, keys, target=None):
     """회차를 상영관 > 영화 > 날짜 로 묶는다. 시각은 넣지 않는다.
 
     오픈 순간에 필요한 건 "어느 관에 무엇이 며칠치 열렸나"까지고, 시간표는
@@ -261,7 +277,7 @@ def render(name, keys, site_no=None):
         lines.append(f"▸ **{scns}**")
         for (title, fmt), ymds in sorted(rooms[scns].items(), key=lambda x: min(x[1])):
             lines.append(f"　{title} · {fmt}" if fmt else f"　{title}")
-            lines.append("　　" + ", ".join(daylabel(y, name, site_no)
+            lines.append("　　" + ", ".join(daylabel(y, target, title)
                                             for y in sorted(set(ymds)))
                          + f" · {len(ymds)}회")
     return "\n".join(lines)
@@ -339,10 +355,7 @@ def load_state():
 
 def alert(name, fresh, cfg):
     log(f"{name} 신규 {len(fresh)}건")
-    t = target_of(cfg, name)
-    # 롯데는 날짜별 예매 딥링크를 모른다. 링크 없이 날짜만 적는다.
-    site_no = None if t.get("chain") == "lotte" else t["site_no"]
-    send(render(name, fresh, site_no), cfg.get("notify", {}))
+    send(render(name, fresh, target_of(cfg, name)), cfg.get("notify", {}))
 
 
 def entry_of(state, name):
@@ -609,7 +622,8 @@ def selftest():
     assert render("x", ["20260902|IMAX관|무제|0730"]).endswith("· 1회")
 
     # 날짜에 걸리는 예매 링크: 극장 + 그 날짜 시간표로 바로
-    linked = render("용산아이파크몰", ["20260902|IMAX관|무제|0730"], "0013")
+    linked = render("용산아이파크몰", ["20260902|IMAX관|무제|0730"],
+                    {"name": "용산아이파크몰", "site_no": "0013"})
     assert ("[09/02(수)](https://cgv.co.kr/cnm/movieBook/cinema?siteNo=0013"
             "&siteNm=%EC%9A%A9%EC%82%B0%EC%95%84%EC%9D%B4%ED%8C%8C%ED%81%AC%EB%AA%B0"
             "&scnYmd=20260902)") in linked, "날짜마다 그 날 시간표 링크"
@@ -736,7 +750,8 @@ def selftest():
     # 롯데: 응답을 CGV 와 같은 키로 바꾸고, 상영관 종류로 거른다
     sav = g["lotte"]
     row = {"ScreenNameKR": "21관", "ScreenDivisionNameKR": "수퍼플렉스",
-           "MovieNameKR": "아바타", "FilmNameKR": "2D", "StartTime": "09:30"}
+           "MovieNameKR": "아바타", "FilmNameKR": "2D", "StartTime": "09:30",
+           "RepresentationMovieCode": "25284"}
     g["lotte"] = lambda m, **k: {"PlaySeqs": {"Items": [
         row, dict(row, ScreenNameKR="5관", ScreenDivisionNameKR="일반"),
         dict(row, ScreenNameKR="1관 샤롯데", ScreenDivisionNameKR="샤롯데")]}}
@@ -746,6 +761,13 @@ def selftest():
         assert "20261205|1관 샤롯데|아바타(2D)|0930" in lotte_day("x", "20261205", []), \
             "관 이름에 종류가 이미 있으면 붙이지 않는다"
         assert len(lotte_day("x", "20261205", [])) == 2, "일반관은 뺀다"
+        wt = {"name": "롯데 월드타워", "chain": "lotte", "site_no": "1|1|1016"}
+        assert ("[12/05(토)](https://www.lottecinema.co.kr/NLCHS/Ticketing?link_channelCode="
+                "naver&link_cinemaCode=1016&link_movieCd=25284&link_date=2026-12-05)") in \
+            render("롯데 월드타워", ["20261205|21관 수퍼플렉스|아바타(2D)|0930"], wt), \
+            "롯데는 영화 코드로 예매 링크"
+        assert "[" not in render("x", ["20261205|21관|모르는영화(2D)|0930"], wt), \
+            "코드를 모르면 링크 없이"
     finally:
         g["lotte"] = sav
     assert SPECIAL_ATTR.get("수퍼플렉스") is None, "롯데 관은 CGV 영화목록 트립와이어에 안 섞인다"
