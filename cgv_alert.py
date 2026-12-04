@@ -115,8 +115,11 @@ def is_special(row, wanted):
     return bool(grades & set(wanted)) if wanted else bool(grades)
 
 
-def fetch_day(site_no, ymd, wanted):
+def fetch_day(target, ymd):
     """하루치 특별관 회차를 {key: 사람이 읽을 문구} 로."""
+    site_no, wanted = target["site_no"], target.get("screens", [])
+    if target.get("chain") == "lotte":
+        return lotte_day(site_no, ymd, wanted)
     found = {}
     for row in get(
         "booking/searchMovScnInfo", siteNo=site_no, scnYmd=ymd, rtctlScopCd="01"
@@ -146,7 +149,7 @@ def movie_list(attr):
     return {r["movNm"] for r in rows}
 
 
-def site_dates(site_no, cap):
+def site_dates(target, cap):
     """그 극장에 상영 일정이 잡힌 날짜. 요청 1건.
 
     회차 API 와 달리 scnYmd 가 필요 없다. 예매가 열리기 전에도 날짜가 먼저 뜨므로
@@ -154,8 +157,58 @@ def site_dates(site_no, cap):
     """
     today = date.today().strftime("%Y%m%d")
     last = (date.today() + timedelta(days=cap)).strftime("%Y%m%d")
-    return [r["scnYmd"] for r in get("booking/searchSiteScnscYmdListBySite", siteNo=site_no)
-            if today <= r["scnYmd"] <= last]
+    if target.get("chain") == "lotte":
+        ymds = lotte_dates(target["site_no"])
+    else:
+        ymds = [r["scnYmd"] for r in get("booking/searchSiteScnscYmdListBySite",
+                                         siteNo=target["site_no"])]
+    return [y for y in ymds if today <= y <= last]
+
+
+# 롯데시네마는 공개 API 가 없다. 예매 페이지가 쓰는 내부 경로를 그대로 부른다.
+# 메서드 이름과 인자를 JSON 으로 싸서 paramList 폼 필드 하나로 POST 한다.
+# 극장 ID 는 "구분|세부구분|극장" 형태 (월드타워 = 1|1|1016).
+LOTTE = "https://www.lottecinema.co.kr/LCWS/Ticketing/TicketingData.aspx"
+
+
+def lotte(method, **params):
+    body = urllib.parse.urlencode({"paramList": json.dumps(
+        {"MethodName": method, "channelType": "HO", "osType": "W",
+         "osVersion": HEADERS["user-agent"], **params})}).encode()
+    req = urllib.request.Request(LOTTE, data=body, headers={
+        "accept-encoding": "gzip", "user-agent": HEADERS["user-agent"],
+        "referer": "https://www.lottecinema.co.kr/NLCHS/Ticketing"})
+    with urllib.request.urlopen(req, timeout=30) as resp:
+        raw = resp.read()
+        if resp.headers.get("content-encoding") == "gzip":
+            raw = gzip.decompress(raw)
+    data = json.loads(raw)
+    if data.get("IsOK") != "true":
+        raise ValueError(f"롯데 {method}: {data.get('ResultMessage')}")
+    return data
+
+
+def lotte_dates(cinema):
+    """그 극장에 상영 일정이 잡힌 날짜 (YYYYMMDD). 요청 1건, gzip 5KB."""
+    rows = lotte("GetInvisibleMoviePlayInfo", cinemaList=cinema, movieCd="",
+                 playDt=date.today().isoformat())["PlayDates"]["Items"]
+    return [r["PlayDate"][:10].replace("-", "") for r in rows]  # "2026-12-05 오전 12:00:00"
+
+
+def lotte_day(cinema, ymd, wanted):
+    """롯데 하루치 회차를 CGV 와 같은 키 형식으로. 상영관 종류는 ScreenDivisionNameKR
+    (수퍼플렉스·수퍼MX4D·광음LED·샤롯데…) 하나뿐이라 그걸 등급으로 본다."""
+    found = {}
+    for r in lotte("GetPlaySequence", playDate=f"{ymd[:4]}-{ymd[4:6]}-{ymd[6:]}",
+                   cinemaID=cinema, representationMovieCode="")["PlaySeqs"]["Items"]:
+        kind = r["ScreenDivisionNameKR"]
+        if not is_special({"tcscnsGradNm": kind}, wanted):
+            continue
+        scns = r["ScreenNameKR"] if kind in r["ScreenNameKR"] else f'{r["ScreenNameKR"]} {kind}'
+        prod = f'{r["MovieNameKR"]}({r["FilmNameKR"]})'
+        found[f'{ymd}|{scns}|{prod}|{r["StartTime"].replace(":", "")}'] = (
+            f'{ymd[4:6]}/{ymd[6:]} {r["StartTime"]} {prod} — {scns}')
+    return found
 
 
 DOW = "월화수목금토일"
@@ -286,7 +339,10 @@ def load_state():
 
 def alert(name, fresh, cfg):
     log(f"{name} 신규 {len(fresh)}건")
-    send(render(name, fresh, target_of(cfg, name)["site_no"]), cfg.get("notify", {}))
+    t = target_of(cfg, name)
+    # 롯데는 날짜별 예매 딥링크를 모른다. 링크 없이 날짜만 적는다.
+    site_no = None if t.get("chain") == "lotte" else t["site_no"]
+    send(render(name, fresh, site_no), cfg.get("notify", {}))
 
 
 def entry_of(state, name):
@@ -319,7 +375,7 @@ def rush(cfg, state, attr, movies):
         found = {}
         for ymd in entry_of(state, name)["dates"] or []:
             try:
-                found.update(fetch_day(target["site_no"], ymd, target.get("screens", [])))
+                found.update(fetch_day(target, ymd))
             except (urllib.error.URLError, OSError, ValueError) as exc:
                 log(f"{name} 긴급조회 중단: {exc}")
                 break
@@ -354,7 +410,7 @@ def tripwire(cfg, state, item):
     target = target_of(cfg, key)
     entry = entry_of(state, key)
     try:
-        now = site_dates(target["site_no"], cfg.get("days_ahead", 60))
+        now = site_dates(target, cfg.get("days_ahead", 60))
     except (urllib.error.URLError, OSError, ValueError) as exc:
         log(f"{key} 날짜목록 실패: {exc}")
         return
@@ -370,7 +426,7 @@ def tripwire(cfg, state, item):
     found = {}
     for ymd in fresh:
         try:
-            found.update(fetch_day(target["site_no"], ymd, target.get("screens", [])))
+            found.update(fetch_day(target, ymd))
         except (urllib.error.URLError, OSError, ValueError) as exc:
             log(f"{key} 신규날짜 조회 중단: {exc}")
             break
@@ -388,7 +444,7 @@ def scan_pair(cfg, state, pair):
     target = target_of(cfg, name)
     entry = entry_of(state, name)
     try:
-        day = fetch_day(target["site_no"], ymd, target.get("screens", []))
+        day = fetch_day(target, ymd)
     except (urllib.error.URLError, OSError, ValueError) as exc:
         log(f"{name} {ymd} 실패: {exc}")
         return
@@ -676,6 +732,24 @@ def selftest():
         assert len(sent) == 2, "쿨다운 중에도 하트비트는 나가야 함"
     finally:
         g["send"], g["save_state"] = sav_send, sav_save
+
+    # 롯데: 응답을 CGV 와 같은 키로 바꾸고, 상영관 종류로 거른다
+    sav = g["lotte"]
+    row = {"ScreenNameKR": "21관", "ScreenDivisionNameKR": "수퍼플렉스",
+           "MovieNameKR": "아바타", "FilmNameKR": "2D", "StartTime": "09:30"}
+    g["lotte"] = lambda m, **k: {"PlaySeqs": {"Items": [
+        row, dict(row, ScreenNameKR="5관", ScreenDivisionNameKR="일반"),
+        dict(row, ScreenNameKR="1관 샤롯데", ScreenDivisionNameKR="샤롯데")]}}
+    try:
+        assert list(lotte_day("1|1|1016", "20261205", ["수퍼플렉스"])) == \
+            ["20261205|21관 수퍼플렉스|아바타(2D)|0930"]
+        assert "20261205|1관 샤롯데|아바타(2D)|0930" in lotte_day("x", "20261205", []), \
+            "관 이름에 종류가 이미 있으면 붙이지 않는다"
+        assert len(lotte_day("x", "20261205", [])) == 2, "일반관은 뺀다"
+    finally:
+        g["lotte"] = sav
+    assert SPECIAL_ATTR.get("수퍼플렉스") is None, "롯데 관은 CGV 영화목록 트립와이어에 안 섞인다"
+    assert lotte_dates("1|1|1016"), "롯데 월드타워 날짜목록"
 
     live = get("booking/searchRegnList")
     assert any(s["siteNm"] == "용산아이파크몰" for r in live for s in r["siteList"])

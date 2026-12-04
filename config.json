@@ -49,6 +49,15 @@
       "screens": [
         "아이맥스"
       ]
+    },
+    {
+      "name": "롯데 월드타워",
+      "chain": "lotte",
+      "site_no": "1|1|1016",
+      "screens": [
+        "수퍼플렉스",
+        "수퍼MX4D"
+      ]
     }
   ],
   "notices": {
