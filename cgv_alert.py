@@ -168,14 +168,14 @@ def site_dates(target, cap):
 # 롯데시네마는 공개 API 가 없다. 예매 페이지가 쓰는 내부 경로를 그대로 부른다.
 # 메서드 이름과 인자를 JSON 으로 싸서 paramList 폼 필드 하나로 POST 한다.
 # 극장 ID 는 "구분|세부구분|극장" 형태 (월드타워 = 1|1|1016).
-LOTTE = "https://www.lottecinema.co.kr/LCWS/Ticketing/TicketingData.aspx"
+LOTTE = "https://www.lottecinema.co.kr/LCWS/"
 
 
-def lotte(method, **params):
+def lotte(method, page="Ticketing/TicketingData.aspx", **params):
     body = urllib.parse.urlencode({"paramList": json.dumps(
         {"MethodName": method, "channelType": "HO", "osType": "W",
          "osVersion": HEADERS["user-agent"], **params})}).encode()
-    req = urllib.request.Request(LOTTE, data=body, headers={
+    req = urllib.request.Request(LOTTE + page, data=body, headers={
         "accept-encoding": "gzip", "user-agent": HEADERS["user-agent"],
         "referer": "https://www.lottecinema.co.kr/NLCHS/Ticketing"})
     with urllib.request.urlopen(req, timeout=30) as resp:
@@ -531,41 +531,55 @@ def notices(cfg, state):
     회차가 실제로 열리는 순간(sweep/fast_check)과 달리, 이쪽은 "O월 O일 O시 오픈"
     같은 사전 공고를 잡는다. 둘은 다른 사건이라 채널도 따로 둘 수 있다.
     """
-    if cooling():
-        return
     conf = cfg.get("notices") or {}
     words = conf.get("keywords") or []
     if not words:
         return
-    try:
-        page = get(
-            "content/event/evt/evt/searchEvtListForPage",
-            sscnsChoiYn="N", expnYn="N", expoChnlCd="01",
-            startRow=0, listCount=conf.get("count", 40),
-        )
-        # 회차 API 와 달리 data 가 {startRow, totalCount, list:[...]} 형태다
-        rows = page.get("list") if isinstance(page, dict) else page
-    except (urllib.error.URLError, OSError, ValueError) as exc:
-        log(f"공고 조회 실패: {exc}")
-        return
-
     pattern = re.compile("|".join(re.escape(w) for w in words), re.IGNORECASE)
-    first = "__notices__" not in state
-    seen = state.setdefault("__notices__", {})
+    if not cooling():  # 쿨다운은 CGV 레이트리밋이다. 롯데는 따로 돈다.
+        try:
+            page = get(
+                "content/event/evt/evt/searchEvtListForPage",
+                sscnsChoiYn="N", expnYn="N", expoChnlCd="01",
+                startRow=0, listCount=conf.get("count", 40),
+            )
+            # 회차 API 와 달리 data 가 {startRow, totalCount, list:[...]} 형태다
+            rows = page.get("list") if isinstance(page, dict) else page
+            announce(conf, state, "__notices__", "", pattern,
+                     [(r.get("evntNo"), r.get("evntNm")) for r in rows])
+        except (urllib.error.URLError, OSError, ValueError) as exc:
+            log(f"공고 조회 실패: {exc}")
+    if any(t.get("chain") == "lotte" for t in cfg.get("targets", [])):
+        try:
+            # 0 = 전체 탭 (리미티드·굿즈·시사회/무대인사·할인). 정렬이 등록순이 아니라
+            # (새 글이 53번째에 끼어 있었다) 상위 N건만 보면 놓친다. 진행 중 전부를 받는다
+            # (12/04 기준 104건, gzip 약 20KB).
+            rows = lotte("GetEventLists", "Event/EventData.aspx", EventClassificationCode="0",
+                         SearchText="", CinemaID="", PageNo=1, PageSize=1000,
+                         MemberNo="0", sortDivCd="1")["Items"]
+            announce(conf, state, "__lotte_notices__", "롯데 ", pattern,
+                     [(r.get("EventID"), r.get("EventName")) for r in rows])
+        except (urllib.error.URLError, OSError, ValueError, KeyError) as exc:
+            log(f"롯데 공고 조회 실패: {exc}")
+
+
+def announce(conf, state, key, label, pattern, rows):
+    """(글번호, 제목) 중 처음 보는 것을 기록하고, 키워드가 든 것만 공고 채널로 알린다."""
+    first = key not in state
+    seen = state.setdefault(key, {})
     fresh = []
-    for row in rows:
-        no = str(row.get("evntNo") or "")
-        name = (row.get("evntNm") or "").strip()
+    for no, name in rows:
+        no, name = str(no or ""), (name or "").strip()
         if not no or no in seen:
             continue
         seen[no] = name
         if pattern.search(name):
             fresh.append(name)
     if first:
-        log(f"공고 기준선 {len(seen)}건 (첫 실행이라 알림 없음)")
+        log(f"{label}공고 기준선 {len(seen)}건 (첫 실행이라 알림 없음)")
     elif fresh:
-        log(f"공고 신규 {len(fresh)}건")
-        send("**예매 오픈 공고**\n" + "\n".join("· " + f for f in fresh),
+        log(f"{label}공고 신규 {len(fresh)}건")
+        send(f"**{label}예매 오픈 공고**\n" + "\n".join("· " + f for f in fresh),
              conf, env="NOTICE_WEBHOOK_URL")
     save_state(state)
 
@@ -627,6 +641,20 @@ def selftest():
     assert ("[09/02(수)](https://cgv.co.kr/cnm/movieBook/cinema?siteNo=0013"
             "&siteNm=%EC%9A%A9%EC%82%B0%EC%95%84%EC%9D%B4%ED%8C%8C%ED%81%AC%EB%AA%B0"
             "&scnYmd=20260902)") in linked, "날짜마다 그 날 시간표 링크"
+
+    # announce: 첫 회는 기준선만, 이후 키워드 든 새 글만 알린다
+    got = []
+    sav_send, sav_save = globals()["send"], globals()["save_state"]
+    globals()["send"], globals()["save_state"] = lambda m, c, env=None: got.append(m), lambda s: None
+    try:
+        st, pat2 = {}, re.compile("예매|수퍼플렉스")
+        announce({}, st, "__lotte_notices__", "롯데 ", pat2, [("1", "<듄> 선예매 이벤트")])
+        assert not got, "첫 회는 기준선만"
+        announce({}, st, "__lotte_notices__", "롯데 ", pat2,
+                 [("1", "<듄> 선예매 이벤트"), ("2", "굿즈 런칭"), ("3", "수퍼플렉스 오픈")])
+        assert got == ["**롯데 예매 오픈 공고**\n· 수퍼플렉스 오픈"], got
+    finally:
+        globals()["send"], globals()["save_state"] = sav_send, sav_save
 
     # 공고 필터: 키워드가 든 것만, 그리고 한 번 본 것은 다시 알리지 않는다
     pat = re.compile("|".join(re.escape(w) for w in ["예매", "IMAX", "SCREENX"]), re.IGNORECASE)
