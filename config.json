@@ -22,20 +22,6 @@
       ]
     },
     {
-      "name": "센텀시티",
-      "site_no": "0089",
-      "screens": [
-        "아이맥스"
-      ]
-    },
-    {
-      "name": "서면",
-      "site_no": "0005",
-      "screens": [
-        "아이맥스"
-      ]
-    },
-    {
       "name": "영등포",
       "site_no": "0059",
       "screens": [
@@ -57,6 +43,23 @@
       "screens": [
         "수퍼플렉스",
         "수퍼MX4D"
+      ]
+    }
+  ],
+  "_disabled_comment": "부산(센텀시티, 서면) 임시 제외 - 다시 감시하려면 _disabled_targets 항목을 targets로 옮기세요",
+  "_disabled_targets": [
+    {
+      "name": "센텀시티",
+      "site_no": "0089",
+      "screens": [
+        "아이맥스"
+      ]
+    },
+    {
+      "name": "서면",
+      "site_no": "0005",
+      "screens": [
+        "아이맥스"
       ]
     }
   ],
